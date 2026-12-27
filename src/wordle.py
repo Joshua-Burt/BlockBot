@@ -314,6 +314,12 @@ async def summarize_month():
     return user_stats
 
 
+async def send_monthly_recap(channel):
+    user_stats = await summarize_month()
+    monthly_output = await generate_monthly_message(user_stats)
+    await channel.send(monthly_output)
+
+
 @tasks.loop(time=datetime.time(7, 30, 0, tzinfo=datetime.datetime.now().astimezone().tzinfo), reconnect=True)
 async def wordle_loop():
     await bot.wait_until_ready()
@@ -324,16 +330,22 @@ async def wordle_loop():
 
     puzzles = []
     bot_messages = []
+    yesterday = datetime.date.today() - datetime.timedelta(days=1)
     
     # Collect all yesterday's puzzles and bot messages
     for message in messages:
         if await is_valid_puzzle(message.content):
             puzzles.append({'user': message.author, 'puzzle': message.content})
         elif message.author == bot.user and "Results of Yesterday's Wordle" in message.content:
-            bot_messages.append(message.content)
+            # Only carry streaks forward from the results posted yesterday
+            if message.created_at.astimezone().date() == yesterday:
+                bot_messages.append(message.content)
 
-    # Exit if no Wordle messages were submitted
+    # Exit if no Wordle messages were submitted yesterday
     if len(puzzles) == 0:
+        # A monthly recap is still due on the first, even if nobody played yesterday
+        if datetime.date.today().day == 1:
+            await send_monthly_recap(channel)
         return
 
     fastest_solve = await get_quickest(puzzles)
@@ -349,6 +361,4 @@ async def wordle_loop():
 
     # Generate a summary of the previous month if it's the 1st of the month
     if datetime.date.today().day == 1:
-        user_stats = await summarize_month()
-        monthly_output = await generate_monthly_message(user_stats)
-        await channel.send(monthly_output)
+        await send_monthly_recap(channel)
