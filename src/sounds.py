@@ -17,7 +17,7 @@ SOUNDS_DIR = PROJECT_ROOT / "sounds"
 INTROS_DIR = SOUNDS_DIR / "intros"
 SHOP_SOUNDS_DIR = SOUNDS_DIR / "shop_sounds"
 SLAM_PATH = SOUNDS_DIR / "slam.mp3"
-VOICE_DISCONNECT_GRACE_SECONDS = 0.5
+VOICE_DISCONNECT_GRACE_SECONDS = 2.0
 
 sound_queue = deque()
 sound_dict = {}
@@ -290,7 +290,7 @@ async def play_queue():
             else:
                 if voice and voice.is_connected():
                     try:
-                        await voice.disconnect(force=True)
+                        await voice.disconnect()
                     except discord.DiscordException as error:
                         await log(f"Voice disconnect failed: {error}")
                 _queue_worker = None
