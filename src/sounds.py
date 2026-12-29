@@ -318,7 +318,6 @@ async def play_sound(sound_item, voice=None):
             await log("Voice client not connected before playing audio.")
             return None
 
-        await asyncio.sleep(0.5)
         audio_length = MP3(str(path)).info.length
         voice.play(discord.FFmpegPCMAudio(source=str(path), options="-loglevel panic"))
 
