@@ -7,7 +7,6 @@ from pathlib import Path
 import discord
 from colorama import Fore
 from discord import option
-from mutagen.mp3 import MP3
 
 from bot import bot
 from log import log
@@ -273,21 +272,20 @@ async def play_queue():
             async with _queue_lock:
                 next_sound = sound_queue[0] if sound_queue else None
 
-            if voice and (next_sound is None or next_sound["channel"] != sound_item["channel"]):
+            if voice and next_sound is not None and next_sound["channel"] != sound_item["channel"]:
                 if voice.is_connected():
                     await voice.disconnect()
                 voice = None
     finally:
-        if voice and voice.is_connected():
-            try:
-                await voice.disconnect(force=True)
-            except discord.DiscordException as error:
-                await log(f"Voice disconnect failed: {error}")
-
         async with _queue_lock:
             if sound_queue:
                 _queue_worker = asyncio.create_task(play_queue())
             else:
+                if voice and voice.is_connected():
+                    try:
+                        await voice.disconnect(force=True)
+                    except discord.DiscordException as error:
+                        await log(f"Voice disconnect failed: {error}")
                 _queue_worker = None
 
 
@@ -299,10 +297,17 @@ async def play_sound(sound_item, voice=None):
 
     voice_channel: discord.VoiceChannel = sound_item["channel"]
 
-    if voice is None or not voice.is_connected() or voice.channel != voice_channel:
-        if voice and voice.is_connected():
-            await voice.disconnect(force=True)
+    if voice is None or not voice.is_connected():
+        voice = next((connected_voice for connected_voice in bot.voice_clients
+                      if connected_voice.guild == voice_channel.guild
+                      and connected_voice.channel == voice_channel
+                      and connected_voice.is_connected()), None)
 
+    if voice and voice.is_connected() and voice.channel != voice_channel:
+        await voice.disconnect(force=True)
+        voice = None
+
+    if voice is None or not voice.is_connected():
         for connected_voice in bot.voice_clients:
             if connected_voice.guild == voice_channel.guild and connected_voice.is_connected():
                 await connected_voice.disconnect(force=True)
@@ -318,14 +323,22 @@ async def play_sound(sound_item, voice=None):
             await log("Voice client not connected before playing audio.")
             return None
 
-        audio_length = MP3(str(path)).info.length
-        voice.play(discord.FFmpegPCMAudio(source=str(path), options="-loglevel panic"))
+        playback = voice.play(
+            discord.FFmpegPCMAudio(source=str(path), options="-loglevel panic"),
+            wait_finish=True,
+        )
 
         if path.resolve() == SLAM_PATH.resolve():
-            await dramatic_exit_kick(sound_item["member"])
-            await asyncio.sleep(2)
+            kick_task = asyncio.create_task(dramatic_exit_kick(sound_item["member"]))
+            try:
+                playback_error = await playback
+            finally:
+                await kick_task
         else:
-            await asyncio.sleep(audio_length + 2)
+            playback_error = await playback
+
+        if playback_error is not None:
+            raise playback_error
     except Exception as error:
         await log(f"Audio playback failed for {path}: {error}")
         if voice.is_connected():

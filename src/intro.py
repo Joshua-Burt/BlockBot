@@ -96,5 +96,5 @@ async def on_voice_state_update(member: discord.Member, before, after):
         file_path = sounds.get_intro_path(filename)
         
         if file_path is not None and file_path.is_file():
-            await log(f"Playing {Fore.YELLOW + member.display_name + Fore.RESET}'s intro in {Fore.YELLOW + member.voice.channel.name + Fore.RESET}")
-            await sounds.add_to_queue(member, file_path)
+            await log(f"Playing {Fore.YELLOW + member.display_name + Fore.RESET}'s intro in {Fore.YELLOW + after.channel.name + Fore.RESET}")
+            await sounds.add_to_queue_channel(member, after.channel, file_path)
