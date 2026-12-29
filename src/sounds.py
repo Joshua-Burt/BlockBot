@@ -273,11 +273,17 @@ async def play_queue():
             async with _queue_lock:
                 next_sound = sound_queue[0] if sound_queue else None
 
-            if voice and next_sound is not None and next_sound["channel"] != sound_item["channel"]:
+            if voice and (next_sound is None or next_sound["channel"] != sound_item["channel"]):
                 if voice.is_connected():
                     await voice.disconnect()
                 voice = None
     finally:
+        if voice and voice.is_connected():
+            try:
+                await voice.disconnect(force=True)
+            except discord.DiscordException as error:
+                await log(f"Voice disconnect failed: {error}")
+
         async with _queue_lock:
             if sound_queue:
                 _queue_worker = asyncio.create_task(play_queue())
@@ -293,20 +299,14 @@ async def play_sound(sound_item, voice=None):
 
     voice_channel: discord.VoiceChannel = sound_item["channel"]
 
-    if voice is None or not voice.is_connected():
-        voice = next((connected_voice for connected_voice in bot.voice_clients
-                      if connected_voice.guild == voice_channel.guild
-                      and connected_voice.channel == voice_channel
-                      and connected_voice.is_connected()), None)
+    if voice is None or not voice.is_connected() or voice.channel != voice_channel:
+        if voice and voice.is_connected():
+            await voice.disconnect(force=True)
 
-    if voice and voice.is_connected() and voice.channel != voice_channel:
-        await voice.disconnect(force=True)
-        voice = None
-
-    if voice is None or not voice.is_connected():
         for connected_voice in bot.voice_clients:
             if connected_voice.guild == voice_channel.guild and connected_voice.is_connected():
                 await connected_voice.disconnect(force=True)
+
         try:
             voice = await voice_channel.connect()
         except discord.DiscordException as error:
