@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import discord
 from colorama import Fore
 from discord import option
@@ -72,8 +70,12 @@ async def change_intro(ctx, attachment, user):
 
         # Apply the new file
         file_name = await json_utils.get_user_field(user.id, "file_name")
+        file_path = sounds.get_intro_path(file_name)
+        if file_path is None:
+            await ctx.respond("Could not determine a valid intro file path", ephemeral=True)
+            return
 
-        await attachment.save(Path(str(Path.cwd()) + f"/../sounds/intros/{str(file_name)}"))
+        await attachment.save(file_path)
 
         await ctx.respond(f"{user.name}'s intro has been changed", ephemeral=True)
         await log(f"Changed {Fore.YELLOW + str(user.name) + Fore.RESET}'s intro")
@@ -91,8 +93,8 @@ async def on_voice_state_update(member: discord.Member, before, after):
 
     if not before.channel and after.channel:
         filename = await json_utils.get_user_field(member.id, 'file_name')
-        file_path = Path("../sounds/intros/" + filename)
+        file_path = sounds.get_intro_path(filename)
         
-        if file_path.exists():
+        if file_path is not None and file_path.is_file():
             await log(f"Playing {Fore.YELLOW + member.display_name + Fore.RESET}'s intro in {Fore.YELLOW + member.voice.channel.name + Fore.RESET}")
-            await sounds.add_to_queue(member, file_path.absolute())
+            await sounds.add_to_queue(member, file_path)

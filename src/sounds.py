@@ -1,41 +1,74 @@
-import operator
-from itertools import count
-from os.path import exists, split
+import asyncio
+import json
+import unicodedata
+from collections import deque
 from pathlib import Path
+
+import discord
 from colorama import Fore
 from discord import option
 from mutagen.mp3 import MP3
-
-import asyncio
-import json
-import os
-import discord
 
 from bot import bot
 from log import log
 from json_utils import update_user, get_sound_price, get_user_field, add_sound, add_sound_uses
 
-is_playing = False
-sound_queue = []
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SOUNDS_DIR = PROJECT_ROOT / "sounds"
+INTROS_DIR = SOUNDS_DIR / "intros"
+SHOP_SOUNDS_DIR = SOUNDS_DIR / "shop_sounds"
+SLAM_PATH = SOUNDS_DIR / "slam.mp3"
+
+sound_queue = deque()
 sound_dict = {}
+_queue_lock = asyncio.Lock()
+_queue_worker = None
+
+
+def normalize_sound_name(name):
+    if not isinstance(name, str):
+        return None
+
+    name = name.strip()
+    if name.lower().endswith(".mp3"):
+        name = name[:-4].rstrip()
+
+    if (not name or name in {".", ".."}
+            or any(character == "/" or unicodedata.category(character) == "Cc" for character in name)):
+        return None
+
+    return name
+
+
+def get_shop_sound_path(sound_name):
+    normalized_name = normalize_sound_name(sound_name)
+    if normalized_name is None:
+        return None
+    return SHOP_SOUNDS_DIR / f"{normalized_name}.mp3"
+
+
+def get_intro_path(file_name):
+    if not isinstance(file_name, str) or not file_name or Path(file_name).name != file_name:
+        return None
+    if Path(file_name).suffix.lower() != ".mp3":
+        return None
+    return INTROS_DIR / file_name
 
 
 async def init():
     global sound_dict
 
-    with open('../json_files/item_prices.json', 'r') as file:
+    with open(PROJECT_ROOT / "json_files" / "item_prices.json", 'r') as file:
         sound_dict = json.load(file)
 
-    if not os.path.exists("../sounds") or \
-       not os.path.exists("../sounds/intros") or \
-       not os.path.exists("../sounds/shop_sounds"):
-        await create_file_structure()
+    await create_file_structure()
 
 
 async def create_file_structure():
-    await log("Creating sounds directory")
-    os.makedirs("../sounds/intros", exist_ok=True)
-    os.makedirs("../sounds/shop_sounds", exist_ok=True)
+    if not INTROS_DIR.exists() or not SHOP_SOUNDS_DIR.exists():
+        await log("Creating sounds directories")
+    INTROS_DIR.mkdir(parents=True, exist_ok=True)
+    SHOP_SOUNDS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 @bot.slash_command(name="shop", description="Display the sounds shop")
@@ -75,7 +108,11 @@ async def pay_to_play(ctx: discord.ApplicationContext, sound_name):
     current_points = await get_user_field(ctx.author.id, "points")
     cost = await get_sound_price(sound_name)
 
-    if ctx.author.voice is None:
+    if current_points is None:
+        await ctx.respond("You're not registered in the points system", ephemeral=True)
+        return
+
+    if ctx.author.voice is None or ctx.author.voice.channel is None:
         await ctx.respond("You ain't in no channel", ephemeral=True)
         return
 
@@ -83,16 +120,20 @@ async def pay_to_play(ctx: discord.ApplicationContext, sound_name):
         await ctx.respond("There's no sound with that name ¯\\_(ツ)_/¯", ephemeral=True)
         return
 
+    sound_path = get_shop_sound_path(sound_name)
+    if sound_path is None or not sound_path.is_file():
+        await ctx.respond("That sound file is unavailable right now", ephemeral=True)
+        return
+
     if current_points >= cost:
         await ctx.respond(f"Playing {sound_name}.mp3")
         await log(f"Playing {Fore.YELLOW + sound_name}.mp3{Fore.RESET}")
         await add_sound_uses(sound_name)
-        await add_to_queue(ctx.author, f"../sounds/shop_sounds/{sound_name}.mp3")
-
         await update_user(ctx.author.id, "points", current_points - cost)
+        await add_to_queue(ctx.author, sound_path)
     else:
         await ctx.respond("Aha you're poor. You're missing {:,} points".format(
-            await get_sound_price(sound_name) - await get_user_field(ctx.author.id, "points")), ephemeral=True)
+            cost - current_points), ephemeral=True)
 
 
 @bot.slash_command(name="air_drop", description="Play a sound in a channel (2x listed price)")
@@ -104,14 +145,20 @@ async def pay_to_play(ctx: discord.ApplicationContext, sound_name):
 )
 async def air_drop(ctx: discord.ApplicationContext, sound_name, channel: discord.VoiceChannel):
     current_points = await get_user_field(ctx.author.id, "points")
-    cost = await get_sound_price(sound_name) * 2
+    listed_cost = await get_sound_price(sound_name)
 
-    if channel is None:
-        await ctx.respond("That's not a channel", ephemeral=True)
+    if current_points is None:
+        await ctx.respond("You're not registered in the points system", ephemeral=True)
         return
 
-    if cost is None:
+    if listed_cost is None:
         await ctx.respond("There's no sound with that name ¯\\_(ツ)_/¯", ephemeral=True)
+        return
+
+    cost = listed_cost * 2
+    sound_path = get_shop_sound_path(sound_name)
+    if sound_path is None or not sound_path.is_file():
+        await ctx.respond("That sound file is unavailable right now", ephemeral=True)
         return
 
     if current_points >= cost:
@@ -119,12 +166,11 @@ async def air_drop(ctx: discord.ApplicationContext, sound_name, channel: discord
         await log(f"Playing {Fore.YELLOW + sound_name}.mp3{Fore.RESET}")
 
         await add_sound_uses(sound_name)
-        await add_to_queue_channel(ctx.author, channel, f"../sounds/shop_sounds/{sound_name}.mp3")
-
         await update_user(ctx.author.id, "points", current_points - cost)
+        await add_to_queue_channel(ctx.author, channel, sound_path)
     else:
         await ctx.respond("Aha you're poor. You're missing {:,} points".format(
-            await get_sound_price(sound_name) - await get_user_field(ctx.author.id, "points")), ephemeral=True)
+            cost - current_points), ephemeral=True)
 
 
 @bot.slash_command(name="add_to_shop", description="Adds a new sound to the shop", )
@@ -135,24 +181,33 @@ async def air_drop(ctx: discord.ApplicationContext, sound_name, channel: discord
     required=True,
 )
 async def add_to_shop(ctx: discord.ApplicationContext, attachment: discord.Attachment, cost, name: discord.Option(str) = ""):
-    if not cost.isnumeric():
+    try:
+        price = int(cost)
+    except (TypeError, ValueError):
         await ctx.respond("The cost must be a number", ephemeral=True)
+        return
 
-    if int(cost) < 0:
+    if price < 0:
         await ctx.respond("The cost cannot be negative", ephemeral=True)
+        return
 
     if attachment.content_type != "audio/mpeg":
         await ctx.respond("Please upload an .mp3 file", ephemeral=True)
+        return
 
-    file = await attachment.to_file()
+    file_name = normalize_sound_name(name) if name else normalize_sound_name(Path(attachment.filename or "").stem)
+    if file_name is None:
+        await ctx.respond("Please use a valid sound name without path characters", ephemeral=True)
+        return
 
-    if name != "":
-        file_name = name
-    else:
-        file_name = os.path.splitext(file.filename)[0]
+    if any(existing_name.casefold() == file_name.casefold() for existing_name in sound_dict):
+        await ctx.respond("A sound with that name already exists", ephemeral=True)
+        return
 
-    await attachment.save(Path(str(Path.cwd()) + f"/../sounds/shop_sounds/{str(file_name)}.mp3"))
-    await add_sound(file_name, int(cost))
+    sound_path = get_shop_sound_path(file_name)
+    await attachment.save(sound_path)
+    await add_sound(file_name, price)
+    sound_dict[file_name] = {"price": price, "times_used": 0}
 
     await ctx.respond(f"Sound {file_name} has been added", ephemeral=True)
     await log(f"Added sound {Fore.YELLOW + file_name + Fore.RESET} to shop")
@@ -162,7 +217,7 @@ async def add_to_shop(ctx: discord.ApplicationContext, attachment: discord.Attac
 async def dramatic_exit(ctx: discord.ApplicationContext):
     if ctx.author.voice is not None:
         await ctx.respond("Dramatic.", ephemeral=True)
-        await add_to_queue(ctx.author, "../sounds/slam.mp3")
+        await add_to_queue(ctx.author, SLAM_PATH)
     else:
         await ctx.respond("How can you exit that which you are not in?", ephemeral=True)
 
@@ -187,9 +242,9 @@ async def test_intro(ctx: discord.ApplicationContext, username):
             await ctx.respond("Please include the '@' at the start of the name of the user's name", ephemeral=True)
         else:
             filename = await get_user_field(user.id, 'file_name')
-            file_path = Path("../sounds/intros/" + filename)
+            file_path = get_intro_path(filename)
             
-            if file_path.exists():
+            if file_path is not None and file_path.is_file():
                 await ctx.respond(f"Playing {user.display_name}'s intro", ephemeral=True)
                 await add_to_queue(ctx.author, file_path.absolute())
             else:
@@ -197,91 +252,109 @@ async def test_intro(ctx: discord.ApplicationContext, username):
 
 
 async def play_queue():
-    global is_playing
-    is_playing = True
+    global _queue_worker
+    voice = None
 
-    while len(sound_queue) > 0:
-        sound_dict = sound_queue.pop(0)
-        voice: discord.VoiceClient = await play_sound(sound_dict)
-        
-        if voice is None:
-            continue
-
-        # Disconnect from the voice channel is there are no more sounds to play
-        if len(sound_queue) == 0:
-            await voice.disconnect()
-            break
-
-        # Disconnect from the voice channel if the next sound isn't in the same channel
-        if sound_dict["channel"] != sound_queue[0]["channel"]:
-            await voice.disconnect()
-
-    is_playing = False
-
-
-async def play_sound(sound_dict):
-    path = sound_dict["path"]
-    if not exists(path):
-        await log(f"Audio file not found: {path}")
-        return None
-    
-    voice_channel: discord.VoiceChannel = sound_dict["channel"]
-    if not voice_channel:
-        await log("No voice channel provided.")
-        return
-    
-    # Leave any connected voice channels within the same guild
-    for x in bot.voice_clients:
-        if x.guild == sound_dict["member"].guild:
-            await x.disconnect(force=True)
-            await asyncio.sleep(1)
-            break
-    
     try:
-        voice: discord.VoiceClient = await voice_channel.connect()
-    except discord.ClientException as e:
-        await log(f"Voice connect failed: {e}")
-        return None
-    
-    
-    # Stay in this channel as long as the next sound is in the same channel
-    while True:
-        if not voice or not voice.is_connected():
-            await log("Voice client not connected before playing audio.")
-            return
-        
-        # This sleep ensures the sound doesn't play too early and overlap the join-call sound.
-        await asyncio.sleep(0.5)
-        
-        audio_length = MP3(path).info.length
-        voice.play(discord.FFmpegPCMAudio(source=path, options="-loglevel panic"))
+        while True:
+            async with _queue_lock:
+                if not sound_queue:
+                    break
+                sound_item = sound_queue.popleft()
 
-        if sound_dict["path"] == "../sounds/slam.mp3":
-            await dramatic_exit_kick(sound_dict["member"])
+            try:
+                voice = await play_sound(sound_item, voice)
+            except Exception as error:
+                await log(f"Audio playback failed: {error}")
+                if voice and voice.is_connected():
+                    await voice.disconnect(force=True)
+                voice = None
+
+            async with _queue_lock:
+                next_sound = sound_queue[0] if sound_queue else None
+
+            if voice and (next_sound is None or next_sound["channel"] != sound_item["channel"]):
+                if voice.is_connected():
+                    await voice.disconnect()
+                voice = None
+    finally:
+        if voice and voice.is_connected():
+            try:
+                await voice.disconnect(force=True)
+            except discord.DiscordException as error:
+                await log(f"Voice disconnect failed: {error}")
+
+        async with _queue_lock:
+            if sound_queue:
+                _queue_worker = asyncio.create_task(play_queue())
+            else:
+                _queue_worker = None
+
+
+async def play_sound(sound_item, voice=None):
+    path = Path(sound_item["path"])
+    if not path.is_file():
+        await log(f"Audio file not found: {path}")
+        return voice
+
+    voice_channel: discord.VoiceChannel = sound_item["channel"]
+
+    if voice is None or not voice.is_connected() or voice.channel != voice_channel:
+        if voice and voice.is_connected():
+            await voice.disconnect(force=True)
+
+        for connected_voice in bot.voice_clients:
+            if connected_voice.guild == voice_channel.guild and connected_voice.is_connected():
+                await connected_voice.disconnect(force=True)
+
+        try:
+            voice = await voice_channel.connect()
+        except discord.DiscordException as error:
+            await log(f"Voice connect failed: {error}")
+            return None
+
+    try:
+        if not voice.is_connected():
+            await log("Voice client not connected before playing audio.")
+            return None
+
+        await asyncio.sleep(0.5)
+        audio_length = MP3(str(path)).info.length
+        voice.play(discord.FFmpegPCMAudio(source=str(path), options="-loglevel panic"))
+
+        if path.resolve() == SLAM_PATH.resolve():
+            await dramatic_exit_kick(sound_item["member"])
             await asyncio.sleep(2)
         else:
             await asyncio.sleep(audio_length + 2)
-
-        # Break from the loop if there are no more sounds
-        if len(sound_queue) == 0:
-            break
-
-        # Change the path to the next sound if they are contained within the same channel
-        if sound_queue[0]["channel"] == sound_dict["channel"]:
-            path = sound_queue.pop()["path"]
-        else:
-            break
+    except Exception as error:
+        await log(f"Audio playback failed for {path}: {error}")
+        if voice.is_connected():
+            await voice.disconnect(force=True)
+        return None
 
     return voice
 
 
 async def add_to_queue_channel(member: discord.Interaction.user, channel: discord.VoiceChannel, sound_path):
-    sound_queue.append({"channel": channel, "path": sound_path, "member": member})
-    if not is_playing:
-        await play_queue()
+    return await _enqueue_sound(member, channel, sound_path)
 
 
 async def add_to_queue(member: discord.Interaction.user, sound_path):
-    sound_queue.append({"channel": member.voice.channel, "path": sound_path, "member": member})
-    if not is_playing:
-        await play_queue()
+    voice_state = getattr(member, "voice", None)
+    channel = getattr(voice_state, "channel", None)
+    if channel is None:
+        await log("Cannot queue audio for a member who is not in a voice channel.")
+        return False
+    return await _enqueue_sound(member, channel, sound_path)
+
+
+async def _enqueue_sound(member, channel, sound_path):
+    global _queue_worker
+
+    async with _queue_lock:
+        sound_queue.append({"channel": channel, "path": sound_path, "member": member})
+        if _queue_worker is None or _queue_worker.done():
+            _queue_worker = asyncio.create_task(play_queue())
+
+    return True
