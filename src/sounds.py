@@ -17,6 +17,7 @@ SOUNDS_DIR = PROJECT_ROOT / "sounds"
 INTROS_DIR = SOUNDS_DIR / "intros"
 SHOP_SOUNDS_DIR = SOUNDS_DIR / "shop_sounds"
 SLAM_PATH = SOUNDS_DIR / "slam.mp3"
+VOICE_DISCONNECT_GRACE_SECONDS = 0.5
 
 sound_queue = deque()
 sound_dict = {}
@@ -277,6 +278,12 @@ async def play_queue():
                     await voice.disconnect()
                 voice = None
     finally:
+        async with _queue_lock:
+            queue_is_empty = not sound_queue
+
+        if queue_is_empty and voice and voice.is_connected():
+            await asyncio.sleep(VOICE_DISCONNECT_GRACE_SECONDS)
+
         async with _queue_lock:
             if sound_queue:
                 _queue_worker = asyncio.create_task(play_queue())
