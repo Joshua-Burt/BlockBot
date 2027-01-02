@@ -316,6 +316,11 @@ async def summarize_month():
 
 async def send_monthly_recap(channel):
     user_stats = await summarize_month()
+
+    # If no puzzle submissions were made for the month, return since there is nothing to recap
+    if not user_stats:
+        return
+
     monthly_output = await generate_monthly_message(user_stats)
     await channel.send(monthly_output)
 
